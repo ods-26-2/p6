@@ -19,6 +19,7 @@ estado_execucao = {
     "pausado": False,
     "session_id": None,
     "recording_id": "rec-001",
+    "source_id": "cam0",
     "position_ms": 0,
     "speed_factor": 1.0,
     "loop": False,
@@ -35,9 +36,15 @@ def publicar_evento(topic, schema, session_id, sequence, payload, captured_at=No
     if schema == "ods.session.started":
         envelope = {
             "schema": schema,
+            "schema_version": "1.0",
             "message_id": str(uuid.uuid4()),
             "message_type": "event",
             "producer": "P6",
+            "published_at": agora,
+            "captured_at": payload.get("started_at", agora),
+            "source_id": source_id,
+            "session_id": session_id,
+            "sequence": sequence,
             "payload": payload
         }
     else:
@@ -63,6 +70,20 @@ def publicar_evento(topic, schema, session_id, sequence, payload, captured_at=No
     )
     producer.poll(0)
 
+def emitir_session_started(recording_id, session_id, source_id, reason="START", previous_session_id=None, sequence=0):
+    agora = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    payload_sessao = {
+        "mode": "REPLAY",
+        "started_at": agora,
+        "sources": [source_id],
+        "recording_id": recording_id,
+        "reason": reason
+    }
+    if previous_session_id:
+        payload_sessao["previous_session_id"] = previous_session_id
+    publicar_evento("ods.session.started", "ods.session.started", session_id, sequence, payload_sessao, captured_at=agora, source_id=source_id)
+    producer.flush()
+
 def executar_replay(recording_id="rec-001", speed_factor=1.0, loop=False, headless=True, session_id=None):
     nova_sessao_replay = session_id or str(uuid.uuid4())
     estado_execucao["ativo"] = True
@@ -77,32 +98,25 @@ def executar_replay(recording_id="rec-001", speed_factor=1.0, loop=False, headle
     conn = sqlite3.connect('p6_metadata.db')
     cursor = conn.cursor()
 
-    cursor.execute("SELECT file_path FROM scenarios WHERE recording_id = ?", (recording_id,))
+    cursor.execute("SELECT file_path, COALESCE(source_id, 'cam0') FROM scenarios WHERE recording_id = ?", (recording_id,))
     row_video = cursor.fetchone()
     caminho_video = row_video[0] if row_video and os.path.exists(row_video[0]) else 'gravacao_p6.mp4'
+    source_id = row_video[1] if row_video and row_video[1] else 'cam0'
+    estado_execucao["source_id"] = source_id
 
     cursor.execute("SELECT COUNT(*) FROM frame_timestamps")
     res_count = cursor.fetchone()
     total_frames = res_count[0] if res_count and res_count[0] > 0 else 150
 
     sequencia_p6 = 0
-
-    payload_sessao = {
-        "mode": "REPLAY",
-        "started_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-        "sources": ["cam0"],
-        "recording_id": recording_id,
-        "reason": "START"
-    }
-    publicar_evento("ods.session.started", "ods.session.started", nova_sessao_replay, sequencia_p6, payload_sessao)
+    emitir_session_started(recording_id, nova_sessao_replay, source_id, reason="START", sequence=sequencia_p6)
     sequencia_p6 += 1
-    producer.flush()
-    print(f"[P6] Sessão REPLAY iniciada ({recording_id}): {nova_sessao_replay}")
+    print(f"[P6] Sessão REPLAY iniciada ({recording_id}, source={source_id}): {nova_sessao_replay}")
 
     cap = cv2.VideoCapture(caminho_video)
     fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
-    largura = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 640)
-    altura = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 480)
+    largura = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or (1920 if source_id == "cam-epi" else 640))
+    altura = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or (1080 if source_id == "cam-epi" else 480))
     duracao_total_ms = int((total_frames / fps) * 1000)
     frame_atual = 0
     ultimo_envio_estado = time.time()
@@ -114,6 +128,8 @@ def executar_replay(recording_id="rec-001", speed_factor=1.0, loop=False, headle
             frame_atual = frame_alvo
             estado_execucao["position_ms"] = estado_execucao["seek_ms"]
             estado_execucao["seek_ms"] = None
+            nova_sessao_replay = estado_execucao["session_id"]
+            sequencia_p6 = 0
 
         if estado_execucao["pausado"]:
             time.sleep(0.2)
@@ -122,6 +138,12 @@ def executar_replay(recording_id="rec-001", speed_factor=1.0, loop=False, headle
         ret, frame = cap.read()
         if not ret:
             if estado_execucao["loop"]:
+                sess_anterior = nova_sessao_replay
+                nova_sessao_replay = str(uuid.uuid4())
+                estado_execucao["session_id"] = nova_sessao_replay
+                sequencia_p6 = 0
+                emitir_session_started(recording_id, nova_sessao_replay, source_id, reason="LOOP", previous_session_id=sess_anterior, sequence=sequencia_p6)
+                sequencia_p6 += 1
                 cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                 frame_atual = 0
                 continue
@@ -142,7 +164,7 @@ def executar_replay(recording_id="rec-001", speed_factor=1.0, loop=False, headle
             "fps": fps,
             "raw": True
         }
-        publicar_evento("ods.p4.frame", "ods.p4.frame", nova_sessao_replay, sequencia_p6, payload_frame, captured_at=timestamp_original)
+        publicar_evento("ods.p4.frame", "ods.p4.frame", nova_sessao_replay, sequencia_p6, payload_frame, captured_at=timestamp_original, source_id=source_id)
         sequencia_p6 += 1
 
         tempo_atual = time.time()
@@ -155,7 +177,7 @@ def executar_replay(recording_id="rec-001", speed_factor=1.0, loop=False, headle
                 "speed_factor": estado_execucao["speed_factor"],
                 "loop": estado_execucao["loop"]
             }
-            publicar_evento("ods.p6.replay.state", "ods.p6.replay.state", nova_sessao_replay, sequencia_p6, payload_estado)
+            publicar_evento("ods.p6.replay.state", "ods.p6.replay.state", nova_sessao_replay, sequencia_p6, payload_estado, source_id=source_id)
             sequencia_p6 += 1
             ultimo_envio_estado = tempo_atual
 
@@ -177,7 +199,7 @@ def executar_replay(recording_id="rec-001", speed_factor=1.0, loop=False, headle
         "speed_factor": estado_execucao["speed_factor"],
         "loop": estado_execucao["loop"]
     }
-    publicar_evento("ods.p6.replay.state", "ods.p6.replay.state", nova_sessao_replay, sequencia_p6, payload_fim)
+    publicar_evento("ods.p6.replay.state", "ods.p6.replay.state", nova_sessao_replay, sequencia_p6, payload_fim, source_id=source_id)
     producer.flush()
 
     cap.release()
