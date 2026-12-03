@@ -115,6 +115,9 @@ def executar_replay(recording_id="rec-001", speed_factor=1.0, loop=False, headle
 
     cap = cv2.VideoCapture(caminho_video)
     fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    frames_video = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    if frames_video > 0:
+        total_frames = frames_video
     largura = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or (1920 if source_id == "cam-epi" else 640))
     altura = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or (1080 if source_id == "cam-epi" else 480))
     duracao_total_ms = int((total_frames / fps) * 1000)
