@@ -92,10 +92,11 @@ def executar_replay(recording_id="rec-001", speed_factor=1.0, loop=False, headle
     conn = sqlite3.connect('p6_metadata.db')
     cursor = conn.cursor()
 
-    cursor.execute("SELECT file_path, COALESCE(source_id, 'cam0') FROM scenarios WHERE recording_id = ?", (recording_id,))
+    cursor.execute("SELECT file_path, COALESCE(source_id, 'cam0'), COALESCE(duration_ms, 5000) FROM scenarios WHERE recording_id = ?", (recording_id,))
     row_video = cursor.fetchone()
     caminho_video = row_video[0] if row_video and os.path.exists(row_video[0]) else 'gravacao_p6.mp4'
     source_id = row_video[1] if row_video and row_video[1] else 'cam0'
+    duracao_banco_ms = max(0, int(row_video[2])) if row_video else 5000
     estado_execucao["source_id"] = source_id
 
     cursor.execute("SELECT COUNT(*) FROM frame_timestamps")
@@ -109,12 +110,16 @@ def executar_replay(recording_id="rec-001", speed_factor=1.0, loop=False, headle
 
     cap = cv2.VideoCapture(caminho_video)
     fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    if fps <= 0 or fps > 240:
+        fps = 30.0
     frames_video = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-    if frames_video > 0:
+    if 0 < frames_video < 10_000_000:
         total_frames = frames_video
+        duracao_total_ms = max(0, int((total_frames / fps) * 1000))
+    else:
+        duracao_total_ms = duracao_banco_ms
     largura = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or (1920 if source_id == "cam-epi" else 640))
     altura = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or (1080 if source_id == "cam-epi" else 480))
-    duracao_total_ms = int((total_frames / fps) * 1000)
     frame_atual = 0
     ultimo_envio_estado = time.time()
 
