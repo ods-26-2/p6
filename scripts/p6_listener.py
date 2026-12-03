@@ -49,7 +49,7 @@ def iniciar_gravacao_simulada(recording_id, description, expected_outcome, sourc
 def montar_resposta_recordings(correlation_id, payload_query):
     conn = sqlite3.connect("p6_metadata.db")
     cursor = conn.cursor()
-    cursor.execute("SELECT recording_id, description, expected_outcome, COALESCE(source_id, 'cam0') FROM scenarios")
+    cursor.execute("SELECT recording_id, description, expected_outcome, COALESCE(source_id, 'cam0'), COALESCE(duration_ms, 5000) FROM scenarios")
     linhas = cursor.fetchall()
     conn.close()
 
@@ -67,7 +67,7 @@ def montar_resposta_recordings(correlation_id, payload_query):
             "started_at": agora_iso,
             "ended_at": agora_iso,
             "sources": [l[3]],
-            "duration_ms": 5000
+            "duration_ms": int(l[4])
         })
 
     resposta = {

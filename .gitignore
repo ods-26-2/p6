@@ -10,7 +10,6 @@ __pycache__/
 .pytest_cache/
 
 # Mídias e artefatos binários gerados localmente
-*.mp4
 !gravacao_p6.mp4
 
 # Bancos de dados de teste / runtime
