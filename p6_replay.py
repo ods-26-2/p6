@@ -36,15 +36,9 @@ def publicar_evento(topic, schema, session_id, sequence, payload, captured_at=No
     if schema == "ods.session.started":
         envelope = {
             "schema": schema,
-            "schema_version": "1.0",
             "message_id": str(uuid.uuid4()),
             "message_type": "event",
             "producer": "P6",
-            "published_at": agora,
-            "captured_at": payload.get("started_at", agora),
-            "source_id": source_id,
-            "session_id": session_id,
-            "sequence": sequence,
             "payload": payload
         }
     else:
