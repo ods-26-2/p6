@@ -10,7 +10,7 @@ from ods_validator import Validator
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 from kafka_client import criar_consumidor, criar_produtor
-from p6_replay import executar_replay, estado_execucao
+from p6_replay import executar_replay, estado_execucao, emitir_session_started
 
 estado_gravacao = {
     "gravando": False,
@@ -22,23 +22,23 @@ val = Validator()
 def agora_utc():
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
-def cenario_existe(recording_id):
+def obter_cenario(recording_id):
     conn = sqlite3.connect("p6_metadata.db")
     cursor = conn.cursor()
-    cursor.execute("SELECT 1 FROM scenarios WHERE recording_id = ?", (recording_id,))
-    existe = cursor.fetchone() is not None
+    cursor.execute("SELECT recording_id, COALESCE(source_id, 'cam0') FROM scenarios WHERE recording_id = ?", (recording_id,))
+    row = cursor.fetchone()
     conn.close()
-    return existe
+    return row
 
-def iniciar_gravacao_simulada(recording_id, description, expected_outcome):
-    print(f"[P6-REC] Gravando fluxo P4/P5 em '{recording_id}'...")
+def iniciar_gravacao_simulada(recording_id, description, expected_outcome, source_id="cam0"):
+    print(f"[P6-REC] Gravando fluxo P4/P5 em '{recording_id}' (source={source_id})...")
     
     conn = sqlite3.connect("p6_metadata.db")
     cursor = conn.cursor()
     cursor.execute('''
-        INSERT OR REPLACE INTO scenarios (recording_id, description, expected_outcome, file_path)
-        VALUES (?, ?, ?, ?)
-    ''', (recording_id, description, expected_outcome, 'gravacao_p6.mp4'))
+        INSERT OR REPLACE INTO scenarios (recording_id, description, expected_outcome, file_path, source_id)
+        VALUES (?, ?, ?, ?, ?)
+    ''', (recording_id, description, expected_outcome, 'gravacao_p6.mp4', source_id))
     conn.commit()
     conn.close()
 
@@ -49,7 +49,7 @@ def iniciar_gravacao_simulada(recording_id, description, expected_outcome):
 def montar_resposta_recordings(correlation_id, payload_query):
     conn = sqlite3.connect("p6_metadata.db")
     cursor = conn.cursor()
-    cursor.execute("SELECT recording_id, description, expected_outcome FROM scenarios")
+    cursor.execute("SELECT recording_id, description, expected_outcome, COALESCE(source_id, 'cam0') FROM scenarios")
     linhas = cursor.fetchall()
     conn.close()
 
@@ -66,15 +66,17 @@ def montar_resposta_recordings(correlation_id, payload_query):
             "label": label_completo,
             "started_at": agora_iso,
             "ended_at": agora_iso,
-            "sources": ["cam0"],
+            "sources": [l[3]],
             "duration_ms": 5000
         })
 
     resposta = {
         "schema": "ods.p6.recordings.reply",
+        "schema_version": "1.0",
         "message_id": str(uuid.uuid4()),
         "message_type": "reply",
         "producer": "P6",
+        "published_at": agora_iso,
         "correlation_id": correlation_id,
         "payload": {
             "status": "OK",
@@ -85,6 +87,8 @@ def montar_resposta_recordings(correlation_id, payload_query):
     return resposta
 
 def publicar_reply(produtor, topico, resposta):
+    resposta.setdefault("schema_version", "1.0")
+    resposta.setdefault("published_at", agora_utc())
     val.validate(resposta)
     produtor.produce(topico, value=json.dumps(resposta).encode('utf-8'))
     produtor.flush()
@@ -133,13 +137,14 @@ def tratar_record_command(produtor, corr_id, payload):
         rec_id = payload.get("recording_id") or f"rec-{uuid.uuid4().hex[:6]}"
         desc = payload.get("label") or payload.get("description") or "Cenário gravado sob demanda"
         expected = payload.get("expected_outcome", "Comportamento nominal esperado")
+        source_principal = source_ids[0]
         inicio = agora_utc()
 
         estado_gravacao["gravando"] = True
         estado_gravacao["recording_id"] = rec_id
         estado_gravacao["started_at"] = inicio
 
-        t = threading.Thread(target=iniciar_gravacao_simulada, args=(rec_id, desc, expected), daemon=True)
+        t = threading.Thread(target=iniciar_gravacao_simulada, args=(rec_id, desc, expected, source_principal), daemon=True)
         t.start()
 
         resposta = {
@@ -236,9 +241,12 @@ def tratar_replay_command(produtor, corr_id, payload):
     acao = (payload.get("action") or "START").upper()
     rec_id = payload.get("recording_id", "rec-001")
 
-    if not cenario_existe(rec_id):
+    cenario = obter_cenario(rec_id)
+    if not cenario:
         publicar_reply(produtor, "ods.p6.replay.reply", montar_erro_replay(corr_id, "RECORDING_NOT_FOUND", f"Cenário '{rec_id}' não encontrado."))
         return
+
+    source_id = cenario[1]
 
     if acao in ("START", "PLAY", "RESTART"):
         speed = float(payload.get("speed_factor", 1.0))
@@ -246,19 +254,22 @@ def tratar_replay_command(produtor, corr_id, payload):
             publicar_reply(produtor, "ods.p6.replay.reply", montar_erro_replay(corr_id, "INVALID_POSITION", "speed_factor deve ser maior que zero."))
             return
         loop = bool(payload.get("loop", False))
+        sess_anterior = estado_execucao["session_id"]
         sess_id = str(uuid.uuid4())
         estado_execucao["session_id"] = sess_id
         estado_execucao["recording_id"] = rec_id
+        estado_execucao["source_id"] = source_id
         estado_execucao["position_ms"] = 0
         estado_execucao["speed_factor"] = speed
         estado_execucao["loop"] = loop
 
         if not estado_execucao["ativo"] or acao == "RESTART":
-            print(f"[REPLAY] Iniciando cenário {rec_id}...")
+            print(f"[REPLAY] Iniciando cenário {rec_id} (source={source_id})...")
             t = threading.Thread(target=executar_replay, args=(rec_id, speed, loop, True, sess_id), daemon=True)
             t.start()
         elif estado_execucao["pausado"]:
             estado_execucao["pausado"] = False
+            emitir_session_started(rec_id, sess_id, source_id, reason=acao, previous_session_id=sess_anterior)
 
         publicar_reply(produtor, "ods.p6.replay.reply", montar_ok_replay(corr_id, rec_id, "PLAYING"))
 
@@ -282,8 +293,12 @@ def tratar_replay_command(produtor, corr_id, payload):
         if not isinstance(pos, int) or pos < 0:
             publicar_reply(produtor, "ods.p6.replay.reply", montar_erro_replay(corr_id, "INVALID_POSITION", "position_ms inválido (deve ser inteiro >= 0)."))
             return
+        sess_anterior = estado_execucao["session_id"]
+        nova_sess = str(uuid.uuid4())
+        estado_execucao["session_id"] = nova_sess
         estado_execucao["seek_ms"] = pos
         estado_execucao["position_ms"] = pos
+        emitir_session_started(rec_id, nova_sess, source_id, reason="SEEK", previous_session_id=sess_anterior)
         estado_str = "PAUSED" if estado_execucao["pausado"] else ("PLAYING" if estado_execucao["ativo"] else "STOPPED")
         publicar_reply(produtor, "ods.p6.replay.reply", montar_ok_replay(corr_id, rec_id, estado_str))
 
@@ -297,7 +312,13 @@ def tratar_replay_command(produtor, corr_id, payload):
         publicar_reply(produtor, "ods.p6.replay.reply", montar_ok_replay(corr_id, rec_id, estado_str))
 
     elif acao == "LOOP":
-        estado_execucao["loop"] = bool(payload.get("loop", False))
+        novo_loop = bool(payload.get("loop", False))
+        estado_execucao["loop"] = novo_loop
+        if novo_loop:
+            sess_anterior = estado_execucao["session_id"]
+            nova_sess = str(uuid.uuid4())
+            estado_execucao["session_id"] = nova_sess
+            emitir_session_started(rec_id, nova_sess, source_id, reason="LOOP", previous_session_id=sess_anterior)
         estado_str = "PAUSED" if estado_execucao["pausado"] else ("PLAYING" if estado_execucao["ativo"] else "STOPPED")
         publicar_reply(produtor, "ods.p6.replay.reply", montar_ok_replay(corr_id, rec_id, estado_str))
 
