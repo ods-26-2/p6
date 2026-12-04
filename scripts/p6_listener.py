@@ -19,14 +19,7 @@ from ods_validator import Validator
 from p6_http import iniciar_servidor_http_background
 from p6_recorder import executar_gravacao_real, garantir_schema_sqlite
 from kafka_client import criar_consumidor, criar_produtor
-from p6_replay import (
-    executar_replay,
-    estado_execucao,
-    emitir_session_started,
-    publicar_estado,
-    zerar_sequencia,
-)
-from p6_gcs import garantir_no_gcs
+from p6_replay import executar_replay, estado_execucao, emitir_session_started, publicar_estado
 
 try:
     from p6_gcs import subir_gravacao_gcs
@@ -46,25 +39,13 @@ def agora_utc():
 def obter_cenario(recording_id):
     conn = sqlite3.connect("p6_metadata.db")
     cursor = conn.cursor()
-    cursor.execute(
-        "SELECT recording_id, COALESCE(source_id, 'cam0'), file_path "
-        "FROM scenarios WHERE recording_id = ?",
-        (recording_id,)
-    )
+    cursor.execute("SELECT recording_id, COALESCE(source_id, 'cam0') FROM scenarios WHERE recording_id = ?", (recording_id,))
     row = cursor.fetchone()
     conn.close()
     return row
 
-<<<<<<< HEAD
-def montar_resposta_recordings(correlation_id, payload_query):
-=======
-
 def publicar_estado_atual(state, recording_id=None, source_id=None):
-    """Publica ods.p6.replay.state com o estado corrente do replay.
-
-    Chamado em toda mudanca de comando (PAUSE/RESUME/SEEK/SPEED/LOOP/STOP) para
-    que o S4 reaja imediatamente, sem esperar o tique de 1 s do motor.
-    """
+    """Publica ods.p6.replay.state com o estado corrente do replay."""
     sessao = estado_execucao.get("session_id")
     if not sessao:
         return
@@ -79,26 +60,8 @@ def publicar_estado_atual(state, recording_id=None, source_id=None):
         source_id or estado_execucao.get("source_id") or "cam0",
     )
 
-def iniciar_gravacao_simulada(recording_id, description, expected_outcome, source_id="cam0"):
-    print(f"[P6-REC] Gravando fluxo P4/P5 em '{recording_id}' (source={source_id})...")
-    
-    conn = sqlite3.connect("p6_metadata.db")
-    cursor = conn.cursor()
-    arquivo = "epi.mp4" if os.path.exists("epi.mp4") else "gravacao_p6.mp4"
-    cursor.execute('''
-        INSERT OR REPLACE INTO scenarios (recording_id, description, expected_outcome, file_path, source_id)
-        VALUES (?, ?, ?, ?, ?)
-    ''', (recording_id, description, expected_outcome, arquivo, source_id))
-    conn.commit()
-    conn.close()
-
-    while estado_gravacao["gravando"] and estado_gravacao["recording_id"] == recording_id:
-        time.sleep(0.5)
-    print(f"[P6-REC] Gravação '{recording_id}' salva e indexada no SQLite.")
-
 def montar_resposta_recordings(correlation_id, payload_query=None):
     payload_query = payload_query or {}
->>>>>>> origin/main
     conn = sqlite3.connect("p6_metadata.db")
     cursor = conn.cursor()
     cursor.execute(
@@ -325,22 +288,15 @@ def tratar_replay_command(produtor, corr_id, payload):
 
         if not estado_execucao["ativo"] or acao == "RESTART":
             print(f"[REPLAY] Iniciando cenário {rec_id} (source={source_id})...")
-<<<<<<< HEAD
             if subir_gravacao_gcs and os.getenv("P6_GCS_BUCKET"):
                 subir_gravacao_gcs(rec_id)
-=======
-            # Entre nuvens o S4 nao compartilha o disco: o objeto no bucket e o
-            # elo. Sobe antes de anunciar a sessao; falha de GCS nao impede o
-            # replay local.
-            garantir_no_gcs(rec_id, cenario[2] if len(cenario) > 2 else None)
->>>>>>> origin/main
             t = threading.Thread(target=executar_replay, args=(rec_id, speed, loop, True, sess_id), daemon=True)
             t.start()
         elif estado_execucao["pausado"]:
             estado_execucao["pausado"] = False
             emitir_session_started(rec_id, sess_id, source_id, reason=acao, previous_session_id=sess_anterior)
+            publicar_estado_atual("PLAYING", rec_id, source_id)
 
-        publicar_estado_atual("PLAYING", rec_id, source_id)
         publicar_reply(produtor, "ods.p6.replay.reply", montar_ok_replay(corr_id, rec_id, "PLAYING"))
 
     elif acao == "RESUME":
