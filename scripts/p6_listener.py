@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 import uuid
 import threading
@@ -19,6 +20,11 @@ from p6_http import iniciar_servidor_http_background
 from p6_recorder import executar_gravacao_real, garantir_schema_sqlite
 from kafka_client import criar_consumidor, criar_produtor
 from p6_replay import executar_replay, estado_execucao, emitir_session_started
+
+try:
+    from p6_gcs import subir_gravacao_gcs
+except ImportError:
+    subir_gravacao_gcs = None
 
 estado_gravacao = {
     "gravando": False,
@@ -265,6 +271,8 @@ def tratar_replay_command(produtor, corr_id, payload):
 
         if not estado_execucao["ativo"] or acao == "RESTART":
             print(f"[REPLAY] Iniciando cenário {rec_id} (source={source_id})...")
+            if subir_gravacao_gcs and os.getenv("P6_GCS_BUCKET"):
+                subir_gravacao_gcs(rec_id)
             t = threading.Thread(target=executar_replay, args=(rec_id, speed, loop, True, sess_id), daemon=True)
             t.start()
         elif estado_execucao["pausado"]:
