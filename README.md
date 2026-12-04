@@ -53,6 +53,22 @@ python3 -u scripts/p6_listener.py
 python3 verificar_kafka_p6.py
 ```
 
+## Integração com o S4 (replay entre nuvens)
+
+O S4 roda em outra VM/nuvem e não compartilha o filesystem do P6. O elo é um
+bucket GCS com um objeto por cenário: `gs://<bucket>/<recording_id>.mp4`.
+
+```bash
+export KAFKA_BOOTSTRAP_SERVERS=34.66.235.91:9093
+export P6_GCS_BUCKET=ods-p6-recordings
+python3 -u scripts/p6_listener.py
+```
+
+No `START` do replay o P6 sobe o MP4 do cenário (se ainda não existir) antes de
+publicar `ods.session.started`. O S4 monta o bucket com `gcsfuse` e consome
+`ods.session.started` + `ods.p6.replay.state` para tocar o vídeo e gerar os
+clipes. Detalhes em `docs/P6-integracao.md` no repositório do S4.
+
 ## Deploy com Docker
 
 A imagem já embute o banco SQLite (`p6_metadata.db`) e a mídia padrão (`gravacao_p6.mp4`) para execução autônoma:

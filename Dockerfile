@@ -16,4 +16,8 @@ COPY . .
 
 EXPOSE 8080
 
+ENV KAFKA_BOOTSTRAP_SERVERS="34.66.235.91:9093"
+# Bucket GCS usado como elo opcional com o S4 na nuvem. Vazio desliga o upload.
+ENV P6_GCS_BUCKET=""
+
 CMD ["python3", "-u", "scripts/p6_listener.py"]
