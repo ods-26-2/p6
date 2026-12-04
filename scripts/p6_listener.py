@@ -7,9 +7,17 @@ import time
 from datetime import datetime, timezone
 import sys
 from pathlib import Path
-from ods_validator import Validator
 
-sys.path.append(str(Path(__file__).resolve().parent.parent))
+ROOT_DIR = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from ods_validator import Validator
+from p6_http import iniciar_servidor_http_background
+from p6_recorder import executar_gravacao_real, garantir_schema_sqlite
 from kafka_client import criar_consumidor, criar_produtor
 from p6_replay import (
     executar_replay,
@@ -19,6 +27,11 @@ from p6_replay import (
     zerar_sequencia,
 )
 from p6_gcs import garantir_no_gcs
+
+try:
+    from p6_gcs import subir_gravacao_gcs
+except ImportError:
+    subir_gravacao_gcs = None
 
 estado_gravacao = {
     "gravando": False,
@@ -42,6 +55,9 @@ def obter_cenario(recording_id):
     conn.close()
     return row
 
+<<<<<<< HEAD
+def montar_resposta_recordings(correlation_id, payload_query):
+=======
 
 def publicar_estado_atual(state, recording_id=None, source_id=None):
     """Publica ods.p6.replay.state com o estado corrente do replay.
@@ -82,9 +98,13 @@ def iniciar_gravacao_simulada(recording_id, description, expected_outcome, sourc
 
 def montar_resposta_recordings(correlation_id, payload_query=None):
     payload_query = payload_query or {}
+>>>>>>> origin/main
     conn = sqlite3.connect("p6_metadata.db")
     cursor = conn.cursor()
-    cursor.execute("SELECT recording_id, description, expected_outcome, COALESCE(source_id, 'cam0'), COALESCE(duration_ms, 5000) FROM scenarios")
+    cursor.execute(
+        "SELECT recording_id, description, expected_outcome, COALESCE(source_id, 'cam0'), "
+        "COALESCE(duration_ms, 5000), started_at, ended_at FROM scenarios"
+    )
     linhas = cursor.fetchall()
     conn.close()
 
@@ -99,8 +119,8 @@ def montar_resposta_recordings(correlation_id, payload_query=None):
         cenarios.append({
             "recording_id": l[0],
             "label": label_completo,
-            "started_at": agora_iso,
-            "ended_at": agora_iso,
+            "started_at": l[5] or agora_iso,
+            "ended_at": l[6] or agora_iso,
             "sources": [l[3]],
             "duration_ms": int(l[4])
         })
@@ -179,7 +199,11 @@ def tratar_record_command(produtor, corr_id, payload):
         estado_gravacao["recording_id"] = rec_id
         estado_gravacao["started_at"] = inicio
 
-        t = threading.Thread(target=iniciar_gravacao_simulada, args=(rec_id, desc, expected, source_principal), daemon=True)
+        t = threading.Thread(
+            target=executar_gravacao_real,
+            args=(rec_id, desc, expected, source_principal, estado_gravacao, inicio),
+            daemon=True,
+        )
         t.start()
 
         resposta = {
@@ -217,6 +241,7 @@ def tratar_record_command(produtor, corr_id, payload):
             publicar_reply(produtor, "ods.p6.record.reply", resposta)
             return
 
+        rec_ativo = estado_gravacao["recording_id"]
         inicio = estado_gravacao["started_at"] or agora_utc()
         fim = agora_utc()
         estado_gravacao["gravando"] = False
@@ -230,7 +255,7 @@ def tratar_record_command(produtor, corr_id, payload):
             "correlation_id": corr_id,
             "payload": {
                 "status": "OK",
-                "recording_id": rec_id,
+                "recording_id": rec_ativo,
                 "started_at": inicio,
                 "ended_at": fim
             }
@@ -300,10 +325,15 @@ def tratar_replay_command(produtor, corr_id, payload):
 
         if not estado_execucao["ativo"] or acao == "RESTART":
             print(f"[REPLAY] Iniciando cenário {rec_id} (source={source_id})...")
+<<<<<<< HEAD
+            if subir_gravacao_gcs and os.getenv("P6_GCS_BUCKET"):
+                subir_gravacao_gcs(rec_id)
+=======
             # Entre nuvens o S4 nao compartilha o disco: o objeto no bucket e o
             # elo. Sobe antes de anunciar a sessao; falha de GCS nao impede o
             # replay local.
             garantir_no_gcs(rec_id, cenario[2] if len(cenario) > 2 else None)
+>>>>>>> origin/main
             t = threading.Thread(target=executar_replay, args=(rec_id, speed, loop, True, sess_id), daemon=True)
             t.start()
         elif estado_execucao["pausado"]:
@@ -375,6 +405,7 @@ def tratar_replay_command(produtor, corr_id, payload):
         publicar_reply(produtor, "ods.p6.replay.reply", montar_ok_replay(corr_id, rec_id, "STOPPED"))
 
 def iniciar_escuta():
+    garantir_schema_sqlite()
     consumidor = criar_consumidor("grupo-p6-listener")
     consumidor.subscribe([
         "ods.p6.recordings.query",
@@ -384,6 +415,8 @@ def iniciar_escuta():
     produtor = criar_produtor()
 
     print("P6 Listener ativo! Ouvindo query, replay.command e record.command...")
+
+    iniciar_servidor_http_background()
 
     try:
         while True:
