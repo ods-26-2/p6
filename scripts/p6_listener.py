@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 import uuid
 import threading
@@ -10,7 +11,14 @@ from ods_validator import Validator
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 from kafka_client import criar_consumidor, criar_produtor
-from p6_replay import executar_replay, estado_execucao, emitir_session_started
+from p6_replay import (
+    executar_replay,
+    estado_execucao,
+    emitir_session_started,
+    publicar_estado,
+    zerar_sequencia,
+)
+from p6_gcs import garantir_no_gcs
 
 estado_gravacao = {
     "gravando": False,
@@ -25,20 +33,46 @@ def agora_utc():
 def obter_cenario(recording_id):
     conn = sqlite3.connect("p6_metadata.db")
     cursor = conn.cursor()
-    cursor.execute("SELECT recording_id, COALESCE(source_id, 'cam0') FROM scenarios WHERE recording_id = ?", (recording_id,))
+    cursor.execute(
+        "SELECT recording_id, COALESCE(source_id, 'cam0'), file_path "
+        "FROM scenarios WHERE recording_id = ?",
+        (recording_id,)
+    )
     row = cursor.fetchone()
     conn.close()
     return row
+
+
+def publicar_estado_atual(state, recording_id=None, source_id=None):
+    """Publica ods.p6.replay.state com o estado corrente do replay.
+
+    Chamado em toda mudanca de comando (PAUSE/RESUME/SEEK/SPEED/LOOP/STOP) para
+    que o S4 reaja imediatamente, sem esperar o tique de 1 s do motor.
+    """
+    sessao = estado_execucao.get("session_id")
+    if not sessao:
+        return
+    publicar_estado(
+        recording_id or estado_execucao.get("recording_id") or "rec-001",
+        sessao,
+        state,
+        estado_execucao.get("position_ms", 0),
+        estado_execucao.get("duration_ms", 0),
+        estado_execucao.get("speed_factor", 1.0),
+        estado_execucao.get("loop", False),
+        source_id or estado_execucao.get("source_id") or "cam0",
+    )
 
 def iniciar_gravacao_simulada(recording_id, description, expected_outcome, source_id="cam0"):
     print(f"[P6-REC] Gravando fluxo P4/P5 em '{recording_id}' (source={source_id})...")
     
     conn = sqlite3.connect("p6_metadata.db")
     cursor = conn.cursor()
+    arquivo = "epi.mp4" if os.path.exists("epi.mp4") else "gravacao_p6.mp4"
     cursor.execute('''
         INSERT OR REPLACE INTO scenarios (recording_id, description, expected_outcome, file_path, source_id)
         VALUES (?, ?, ?, ?, ?)
-    ''', (recording_id, description, expected_outcome, 'gravacao_p6.mp4', source_id))
+    ''', (recording_id, description, expected_outcome, arquivo, source_id))
     conn.commit()
     conn.close()
 
@@ -46,7 +80,8 @@ def iniciar_gravacao_simulada(recording_id, description, expected_outcome, sourc
         time.sleep(0.5)
     print(f"[P6-REC] Gravação '{recording_id}' salva e indexada no SQLite.")
 
-def montar_resposta_recordings(correlation_id, payload_query):
+def montar_resposta_recordings(correlation_id, payload_query=None):
+    payload_query = payload_query or {}
     conn = sqlite3.connect("p6_metadata.db")
     cursor = conn.cursor()
     cursor.execute("SELECT recording_id, description, expected_outcome, COALESCE(source_id, 'cam0'), COALESCE(duration_ms, 5000) FROM scenarios")
@@ -265,12 +300,17 @@ def tratar_replay_command(produtor, corr_id, payload):
 
         if not estado_execucao["ativo"] or acao == "RESTART":
             print(f"[REPLAY] Iniciando cenário {rec_id} (source={source_id})...")
+            # Entre nuvens o S4 nao compartilha o disco: o objeto no bucket e o
+            # elo. Sobe antes de anunciar a sessao; falha de GCS nao impede o
+            # replay local.
+            garantir_no_gcs(rec_id, cenario[2] if len(cenario) > 2 else None)
             t = threading.Thread(target=executar_replay, args=(rec_id, speed, loop, True, sess_id), daemon=True)
             t.start()
         elif estado_execucao["pausado"]:
             estado_execucao["pausado"] = False
             emitir_session_started(rec_id, sess_id, source_id, reason=acao, previous_session_id=sess_anterior)
 
+        publicar_estado_atual("PLAYING", rec_id, source_id)
         publicar_reply(produtor, "ods.p6.replay.reply", montar_ok_replay(corr_id, rec_id, "PLAYING"))
 
     elif acao == "RESUME":
@@ -278,6 +318,7 @@ def tratar_replay_command(produtor, corr_id, payload):
             publicar_reply(produtor, "ods.p6.replay.reply", montar_erro_replay(corr_id, "NOT_PLAYING", "Nenhuma sessão de replay ativa para retomar."))
             return
         estado_execucao["pausado"] = False
+        publicar_estado_atual("PLAYING", rec_id, source_id)
         publicar_reply(produtor, "ods.p6.replay.reply", montar_ok_replay(corr_id, rec_id, "PLAYING"))
 
     elif acao == "PAUSE":
@@ -286,6 +327,7 @@ def tratar_replay_command(produtor, corr_id, payload):
             return
         estado_execucao["pausado"] = True
         print("[REPLAY] Pausado.")
+        publicar_estado_atual("PAUSED", rec_id, source_id)
         publicar_reply(produtor, "ods.p6.replay.reply", montar_ok_replay(corr_id, rec_id, "PAUSED"))
 
     elif acao == "SEEK":
@@ -300,6 +342,7 @@ def tratar_replay_command(produtor, corr_id, payload):
         estado_execucao["position_ms"] = pos
         emitir_session_started(rec_id, nova_sess, source_id, reason="SEEK", previous_session_id=sess_anterior)
         estado_str = "PAUSED" if estado_execucao["pausado"] else ("PLAYING" if estado_execucao["ativo"] else "STOPPED")
+        publicar_estado_atual(estado_str, rec_id, source_id)
         publicar_reply(produtor, "ods.p6.replay.reply", montar_ok_replay(corr_id, rec_id, estado_str))
 
     elif acao == "SPEED":
@@ -309,6 +352,7 @@ def tratar_replay_command(produtor, corr_id, payload):
             return
         estado_execucao["speed_factor"] = speed
         estado_str = "PAUSED" if estado_execucao["pausado"] else ("PLAYING" if estado_execucao["ativo"] else "STOPPED")
+        publicar_estado_atual(estado_str, rec_id, source_id)
         publicar_reply(produtor, "ods.p6.replay.reply", montar_ok_replay(corr_id, rec_id, estado_str))
 
     elif acao == "LOOP":
@@ -320,12 +364,14 @@ def tratar_replay_command(produtor, corr_id, payload):
             estado_execucao["session_id"] = nova_sess
             emitir_session_started(rec_id, nova_sess, source_id, reason="LOOP", previous_session_id=sess_anterior)
         estado_str = "PAUSED" if estado_execucao["pausado"] else ("PLAYING" if estado_execucao["ativo"] else "STOPPED")
+        publicar_estado_atual(estado_str, rec_id, source_id)
         publicar_reply(produtor, "ods.p6.replay.reply", montar_ok_replay(corr_id, rec_id, estado_str))
 
     elif acao == "STOP":
         estado_execucao["ativo"] = False
         estado_execucao["pausado"] = False
         print("[REPLAY] Parando...")
+        publicar_estado_atual("STOPPED", rec_id, source_id)
         publicar_reply(produtor, "ods.p6.replay.reply", montar_ok_replay(corr_id, rec_id, "STOPPED"))
 
 def iniciar_escuta():
