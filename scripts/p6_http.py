@@ -7,16 +7,16 @@ from typing import Optional
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response
 
 DB_PATH = os.getenv("P6_DB_PATH", "p6_metadata.db")
-RECORDINGS_DIR = Path(os.getenv("P6_RECORDINGS_DIR", "."))
+RECORDINGS_DIR = Path(os.getenv("P6_RECORDINGS_DIR", "recordings"))
 HTTP_HOST = os.getenv("P6_HTTP_HOST", "0.0.0.0")
 HTTP_PORT = int(os.getenv("P6_HTTP_PORT", "8080"))
 
 app = FastAPI(
     title="ODS P6 - Media & Replay HTTP API",
-    version="1.0.0",
+    version="1.1.0",
     description="API HTTP para consulta e streaming de gravações locais do P6 (Jetson/Cloud) para o S4.",
 )
 
@@ -28,16 +28,15 @@ def _get_db_connection() -> sqlite3.Connection:
 
 
 def _resolve_video_path(file_path: str) -> Path:
+    if not file_path:
+        raise FileNotFoundError("Caminho do arquivo de vídeo vazio no registro.")
     candidate = Path(file_path)
     if candidate.is_file():
         return candidate
-    in_dir = RECORDINGS_DIR / file_path
+    in_dir = RECORDINGS_DIR / candidate.name
     if in_dir.is_file():
         return in_dir
-    fallback = Path("epi.mp4")
-    if fallback.is_file():
-        return fallback
-    raise FileNotFoundError(f"Arquivo de vídeo não encontrado: {file_path}")
+    raise FileNotFoundError(f"Arquivo de vídeo não encontrado em disco: {file_path}")
 
 
 def _row_to_dict(row: sqlite3.Row) -> dict:
@@ -129,8 +128,9 @@ def stream_recording(
 ):
     """
     Faz streaming HTTP do arquivo MP4 da gravação.
-    - Sem start_ms/end_ms: usa FileResponse com suporte nativo a HTTP Range (206 Partial Content / seek).
-    - Com start_ms e/ou end_ms: recorta o intervalo sob demanda via ffmpeg sem reencodar (-c copy).
+    - 404 se recording_id ou arquivo físico não existir.
+    - 422 se start_ms/end_ms ultrapassar a duração do vídeo ou tiver intervalo inválido.
+    - 502 se o ffmpeg falhar ou produzir saída vazia.
     """
     conn = _get_db_connection()
     try:
@@ -149,7 +149,24 @@ def stream_recording(
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 
-    # Caso 1: Streaming completo com suporte nativo a HTTP Range (ideal para GStreamer/OpenCV/curl)
+    duration_ms = row["duration_ms"] if "duration_ms" in row.keys() and row["duration_ms"] else None
+
+    if start_ms is not None and end_ms is not None and end_ms <= start_ms:
+        raise HTTPException(status_code=422, detail="end_ms deve ser maior que start_ms.")
+
+    if duration_ms is not None and duration_ms > 0:
+        if start_ms is not None and start_ms >= duration_ms:
+            raise HTTPException(
+                status_code=422,
+                detail=f"start_ms ({start_ms}) está além da duração do vídeo ({duration_ms} ms).",
+            )
+        if end_ms is not None and end_ms > duration_ms:
+            raise HTTPException(
+                status_code=422,
+                detail=f"end_ms ({end_ms}) ultrapassa a duração do vídeo ({duration_ms} ms).",
+            )
+
+    # Caso 1: Streaming completo com suporte nativo a HTTP Range (206 Partial Content)
     if start_ms is None and end_ms is None:
         return FileResponse(
             path=str(video_path),
@@ -157,10 +174,7 @@ def stream_recording(
             filename=f"{recording_id}.mp4",
         )
 
-    # Caso 2: Recorte por janela temporal (start_ms / end_ms) via ffmpeg stream copy
-    if start_ms is not None and end_ms is not None and end_ms <= start_ms:
-        raise HTTPException(status_code=400, detail="end_ms deve ser maior que start_ms.")
-
+    # Caso 2: Recorte por janela temporal via ffmpeg stream copy
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
     if start_ms is not None:
         cmd += ["-ss", f"{start_ms / 1000.0:.3f}"]
@@ -175,30 +189,21 @@ def stream_recording(
     ]
 
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
     except FileNotFoundError:
         raise HTTPException(
             status_code=500,
             detail="ffmpeg não instalado no ambiente do P6 para recorte temporal.",
         )
+    except subprocess.TimeoutExpired:
+        raise HTTPException(status_code=504, detail="Timeout ao recortar vídeo via ffmpeg.")
 
-    def _iter_stream():
-        try:
-            assert proc.stdout is not None
-            while True:
-                chunk = proc.stdout.read(64 * 1024)
-                if not chunk:
-                    break
-                yield chunk
-        finally:
-            if proc.stdout:
-                proc.stdout.close()
-            if proc.stderr:
-                proc.stderr.close()
-            proc.wait()
+    if res.returncode != 0 or not res.stdout:
+        err_msg = res.stderr.decode("utf-8", errors="ignore").strip() or "saída vazia do ffmpeg"
+        raise HTTPException(status_code=502, detail=f"Falha no recorte ffmpeg: {err_msg}")
 
-    return StreamingResponse(
-        _iter_stream(),
+    return Response(
+        content=res.stdout,
         media_type="video/mp4",
         headers={"Content-Disposition": f'inline; filename="{recording_id}_clip.mp4"'},
     )

@@ -323,9 +323,9 @@ def tratar_replay_command(produtor, corr_id, payload):
             return
         sess_anterior = estado_execucao["session_id"]
         nova_sess = str(uuid.uuid4())
-        estado_execucao["session_id"] = nova_sess
         estado_execucao["seek_ms"] = pos
         estado_execucao["position_ms"] = pos
+        estado_execucao["session_id"] = nova_sess
         emitir_session_started(rec_id, nova_sess, source_id, reason="SEEK", previous_session_id=sess_anterior)
         estado_str = "PAUSED" if estado_execucao["pausado"] else ("PLAYING" if estado_execucao["ativo"] else "STOPPED")
         publicar_estado_atual(estado_str, rec_id, source_id)
