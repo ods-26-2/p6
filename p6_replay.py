@@ -161,7 +161,7 @@ def executar_replay(recording_id="rec-001", speed_factor=1.0, loop=False,
     estado_execucao["loop"] = loop
     estado_execucao["seek_ms"] = None
 
-    conn = sqlite3.connect("p6_metadata.db")
+    conn = sqlite3.connect(os.getenv("P6_DB_PATH", "p6_metadata.db"))
     cursor = conn.cursor()
 
     cursor.execute(

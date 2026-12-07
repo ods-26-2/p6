@@ -19,7 +19,7 @@ from kafka_client import criar_consumidor
 
 DB_PATH = os.getenv("P6_DB_PATH", "p6_metadata.db")
 RECORDINGS_DIR = Path(os.getenv("P6_RECORDINGS_DIR", "recordings"))
-CAPTURE_MODE = os.getenv("P6_CAPTURE_MODE", "kafka").strip().lower()  # kafka | rtsp | device
+CAPTURE_MODE = os.getenv("P6_CAPTURE_MODE", "kafka").strip().lower()
 VIDEO_TOPIC = os.getenv("P6_VIDEO_TOPIC", "ods.p4.frame")
 AUDIO_TOPIC = os.getenv("P6_AUDIO_TOPIC", "ods.p5.audio")
 RTSP_URL_TEMPLATE = os.getenv("P6_RTSP_URL_TEMPLATE", "rtsp://127.0.0.1:8554/{source_id}")
@@ -32,7 +32,7 @@ def agora_utc() -> str:
 
 
 def garantir_schema_sqlite(db_path: str = DB_PATH) -> None:
-    """Garante que a tabela scenarios tenha colunas de timestamps e duração para gravações reais."""
+    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db_path)
     try:
         cursor = conn.cursor()
@@ -64,14 +64,7 @@ def garantir_schema_sqlite(db_path: str = DB_PATH) -> None:
         conn.close()
 
 
-def _registrar_inicio_db(
-    recording_id: str,
-    description: str,
-    expected_outcome: str,
-    file_path: str,
-    source_id: str,
-    started_at: str,
-) -> None:
+def _registrar_inicio_db(recording_id: str, description: str, expected_outcome: str, file_path: str, source_id: str, started_at: str) -> None:
     garantir_schema_sqlite()
     conn = sqlite3.connect(DB_PATH)
     try:
@@ -88,16 +81,20 @@ def _registrar_inicio_db(
         conn.close()
 
 
+def _atualizar_primeiro_quadro_db(recording_id: str, first_frame_at: str) -> None:
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        conn.execute("UPDATE scenarios SET started_at = ? WHERE recording_id = ?", (first_frame_at, recording_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def _finalizar_registro_db(recording_id: str, ended_at: str, duration_ms: int) -> None:
     conn = sqlite3.connect(DB_PATH)
     try:
         conn.execute(
-            """
-            UPDATE scenarios
-               SET ended_at = ?,
-                   duration_ms = ?
-             WHERE recording_id = ?
-            """,
+            "UPDATE scenarios SET ended_at = ?, duration_ms = ? WHERE recording_id = ?",
             (ended_at, max(0, int(duration_ms)), recording_id),
         )
         conn.commit()
@@ -106,39 +103,23 @@ def _finalizar_registro_db(recording_id: str, ended_at: str, duration_ms: int) -
 
 
 def _extrair_frame_bgr(dados: dict) -> Optional[np.ndarray]:
-    """Extrai frame de imagem de mensagens Kafka do P4 em diferentes formatos possíveis de payload."""
     payload = dados.get("payload") if isinstance(dados.get("payload"), dict) else dados
-    b64_str = (
-        payload.get("image_b64")
-        or payload.get("frame_b64")
-        or payload.get("frame")
-        or payload.get("image")
-        or payload.get("data")
-    )
+    b64_str = payload.get("image_b64") or payload.get("frame_b64") or payload.get("frame") or payload.get("image") or payload.get("data")
     if not b64_str or not isinstance(b64_str, str):
         return None
-
     if "," in b64_str and b64_str.startswith("data:"):
         b64_str = b64_str.split(",", 1)[1]
-
     try:
         raw = base64.b64decode(b64_str)
         arr = np.frombuffer(raw, dtype=np.uint8)
-        frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-        return frame
+        return cv2.imdecode(arr, cv2.IMREAD_COLOR)
     except Exception:
         return None
 
 
 def _extrair_audio_bytes(dados: dict) -> Optional[bytes]:
-    """Extrai chunk de áudio Base64 do P5 (PCM/WAV) se disponível."""
     payload = dados.get("payload") if isinstance(dados.get("payload"), dict) else dados
-    b64_str = (
-        payload.get("audio_b64")
-        or payload.get("chunk_b64")
-        or payload.get("audio")
-        or payload.get("data")
-    )
+    b64_str = payload.get("audio_b64") or payload.get("chunk_b64") or payload.get("audio") or payload.get("data")
     if not b64_str or not isinstance(b64_str, str):
         return None
     try:
@@ -147,37 +128,28 @@ def _extrair_audio_bytes(dados: dict) -> Optional[bytes]:
         return None
 
 
-def _gravar_via_ffmpeg_direto(
-    input_args: list[str],
-    output_path: Path,
-    estado_gravacao: dict,
-    recording_id: str,
-) -> int:
-    """Grava direto de RTSP ou /dev/video* via ffmpeg enquanto estado_gravacao['gravando'] for True."""
+def _gravar_via_ffmpeg_direto(input_args: list[str], output_path: Path, estado_gravacao: dict, recording_id: str) -> int:
     cmd = [
-        "ffmpeg",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
         *input_args,
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-pix_fmt",
-        "yuv420p",
-        "-movflags",
-        "+faststart",
+        "-c:v", "libx264", "-preset", "ultrafast",
+        "-g", "24", "-keyint_min", "24", "-sc_threshold", "0",
+        "-pix_fmt", "yuv420p",
+        "-movflags", "frag_keyframe+empty_moov+default_base_moof",
         str(output_path),
     ]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    primeiro_frame_registrado = False
     t0 = time.monotonic()
     try:
         while estado_gravacao.get("gravando") and estado_gravacao.get("recording_id") == recording_id:
             if proc.poll() is not None:
                 break
-            time.sleep(0.25)
+            if not primeiro_frame_registrado and output_path.is_file() and output_path.stat().st_size > 0:
+                primeiro_frame_registrado = True
+                t0 = time.monotonic()
+                _atualizar_primeiro_quadro_db(recording_id, agora_utc())
+            time.sleep(0.1)
     finally:
         if proc.poll() is None:
             try:
@@ -191,41 +163,29 @@ def _gravar_via_ffmpeg_direto(
     return int((time.monotonic() - t0) * 1000)
 
 
-def _gravar_via_kafka(
-    output_path: Path,
-    source_id: str,
-    estado_gravacao: dict,
-    recording_id: str,
-) -> int:
-    """Consome frames de vídeo do P4 (e áudio do P5 se houver) via Kafka e grava MP4 em disco."""
+def _gravar_via_kafka(output_path: Path, source_id: str, estado_gravacao: dict, recording_id: str) -> int:
     group_id = f"grupo-p6-recorder-{uuid.uuid4().hex[:8]}"
     consumidor = criar_consumidor(group_id)
-    topicos = [VIDEO_TOPIC]
-    if AUDIO_TOPIC:
-        topicos.append(AUDIO_TOPIC)
+    topicos = [VIDEO_TOPIC] + ([AUDIO_TOPIC] if AUDIO_TOPIC else [])
     consumidor.subscribe(topicos)
 
-    writer: Optional[cv2.VideoWriter] = None
-    audio_raw_path = output_path.with_suffix(".audio.raw")
-    audio_file = open(audio_raw_path, "wb")
+    ffmpeg_proc: Optional[subprocess.Popen] = None
+    writer_cv: Optional[cv2.VideoWriter] = None
     frames_gravados = 0
     chunks_audio = 0
     t0 = time.monotonic()
 
     try:
         while estado_gravacao.get("gravando") and estado_gravacao.get("recording_id") == recording_id:
-            msg = consumidor.poll(0.2)
+            msg = consumidor.poll(0.1)
             if msg is None or msg.error():
                 continue
-
             try:
                 dados = json.loads(msg.value().decode("utf-8"))
             except Exception:
                 continue
 
-            msg_source = dados.get("source_id") or (
-                dados.get("payload", {}).get("source_id") if isinstance(dados.get("payload"), dict) else None
-            )
+            msg_source = dados.get("source_id") or (dados.get("payload", {}).get("source_id") if isinstance(dados.get("payload"), dict) else None)
             if msg_source and source_id and msg_source != source_id:
                 continue
 
@@ -233,138 +193,82 @@ def _gravar_via_kafka(
                 frame = _extrair_frame_bgr(dados)
                 if frame is None:
                     continue
-                if writer is None:
+
+                if frames_gravados == 0:
                     h, w = frame.shape[:2]
-                    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-                    writer = cv2.VideoWriter(str(output_path), fourcc, DEFAULT_FPS, (w, h))
-                writer.write(frame)
+                    t0 = time.monotonic()
+                    _atualizar_primeiro_quadro_db(recording_id, agora_utc())
+                    if shutil.which("ffmpeg"):
+                        cmd = [
+                            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                            "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-r", str(DEFAULT_FPS), "-i", "pipe:0",
+                            "-c:v", "libx264", "-preset", "ultrafast",
+                            "-g", "24", "-keyint_min", "24", "-sc_threshold", "0",
+                            "-pix_fmt", "yuv420p",
+                            "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+                            str(output_path),
+                        ]
+                        ffmpeg_proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                    else:
+                        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                        writer_cv = cv2.VideoWriter(str(output_path), fourcc, DEFAULT_FPS, (w, h))
+
+                if ffmpeg_proc and ffmpeg_proc.stdin:
+                    ffmpeg_proc.stdin.write(frame.tobytes())
+                elif writer_cv is not None:
+                    writer_cv.write(frame)
                 frames_gravados += 1
 
             elif AUDIO_TOPIC and msg.topic() == AUDIO_TOPIC:
-                chunk = _extrair_audio_bytes(dados)
-                if chunk:
-                    audio_file.write(chunk)
+                if _extrair_audio_bytes(dados):
                     chunks_audio += 1
     finally:
         consumidor.close()
-        audio_file.close()
-        if writer is not None:
-            writer.release()
+        if ffmpeg_proc is not None:
+            try:
+                if ffmpeg_proc.stdin:
+                    ffmpeg_proc.stdin.close()
+                ffmpeg_proc.wait(timeout=5)
+            except Exception:
+                ffmpeg_proc.terminate()
+        if writer_cv is not None:
+            writer_cv.release()
 
     duracao_real_ms = int((time.monotonic() - t0) * 1000)
 
-    if frames_gravados > 0 and output_path.is_file() and shutil.which("ffmpeg"):
-        tmp_h264 = output_path.with_suffix(".h264.mp4")
-        cmd = [
-            "ffmpeg",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-i",
-            str(output_path),
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+faststart",
-            str(tmp_h264),
-        ]
-        res = subprocess.run(cmd, check=False)
-        if res.returncode == 0 and tmp_h264.is_file():
-            tmp_h264.replace(output_path)
+    if frames_gravados == 0 and shutil.which("ffmpeg"):
+        segundos = max(1, round(duracao_real_ms / 1000))
+        subprocess.run(
+            [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", f"color=c=black:s=640x360:r=24:d={segundos}",
+                "-c:v", "libx264", "-preset", "ultrafast",
+                "-g", "24", "-keyint_min", "24", "-sc_threshold", "0",
+                "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                str(output_path),
+            ],
+            check=False,
+        )
+        print(f"[P6-REC] Aviso: 0 frames recebidos de '{VIDEO_TOPIC}'; gerado MP4 sintético de {segundos}s.")
 
-    if audio_raw_path.exists():
-        audio_raw_path.unlink()
-
-    if frames_gravados == 0:
-        if Path("epi.mp4").is_file():
-            shutil.copy2("epi.mp4", output_path)
-            print(f"[P6-REC] Aviso: 0 frames recebidos de '{VIDEO_TOPIC}'; usado fallback 'epi.mp4' em {output_path}.")
-        elif shutil.which("ffmpeg"):
-            segundos = max(1, round(duracao_real_ms / 1000))
-            subprocess.run(
-                [
-                    "ffmpeg",
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-y",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    f"color=c=black:s=640x360:r=24:d={segundos}",
-                    "-c:v",
-                    "libx264",
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-movflags",
-                    "+faststart",
-                    str(output_path),
-                ],
-                check=False,
-            )
-            print(f"[P6-REC] Aviso: 0 frames recebidos de '{VIDEO_TOPIC}'; gerado MP4 sintético de {segundos}s.")
-
-    print(
-        f"[P6-REC] Captura Kafka encerrada ({recording_id}): "
-        f"{frames_gravados} frames vídeo, {chunks_audio} chunks áudio, {duracao_real_ms} ms."
-    )
+    print(f"[P6-REC] Captura Kafka encerrada ({recording_id}): {frames_gravados} frames, {chunks_audio} áudio, {duracao_real_ms} ms.")
     return duracao_real_ms
 
 
-def executar_gravacao_real(
-    recording_id: str,
-    description: str,
-    expected_outcome: str,
-    source_id: str,
-    estado_gravacao: dict,
-    started_at: Optional[str] = None,
-) -> None:
-    """Executa a gravação real do fluxo P4/P5 em disco e indexa metadados no SQLite."""
+def executar_gravacao_real(recording_id: str, description: str, expected_outcome: str, source_id: str, estado_gravacao: dict, started_at: Optional[str] = None) -> None:
     RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
     output_path = RECORDINGS_DIR / f"{recording_id}.mp4"
     inicio = started_at or agora_utc()
 
-    print(
-        f"[P6-REC] Iniciando gravação '{recording_id}' "
-        f"(mode={CAPTURE_MODE}, source={source_id}) -> {output_path}"
-    )
-    _registrar_inicio_db(
-        recording_id=recording_id,
-        description=description,
-        expected_outcome=expected_outcome,
-        file_path=str(output_path),
-        source_id=source_id,
-        started_at=inicio,
-    )
+    print(f"[P6-REC] Iniciando gravação '{recording_id}' (mode={CAPTURE_MODE}, source={source_id}) -> {output_path}")
+    _registrar_inicio_db(recording_id, description, expected_outcome, str(output_path), source_id, inicio)
 
     if CAPTURE_MODE == "rtsp":
-        rtsp_url = RTSP_URL_TEMPLATE.format(source_id=source_id)
-        duracao_ms = _gravar_via_ffmpeg_direto(
-            ["-rtsp_transport", "tcp", "-i", rtsp_url],
-            output_path,
-            estado_gravacao,
-            recording_id,
-        )
+        duracao_ms = _gravar_via_ffmpeg_direto(["-rtsp_transport", "tcp", "-i", RTSP_URL_TEMPLATE.format(source_id=source_id)], output_path, estado_gravacao, recording_id)
     elif CAPTURE_MODE == "device":
-        duracao_ms = _gravar_via_ffmpeg_direto(
-            ["-f", "v4l2", "-i", DEVICE_PATH],
-            output_path,
-            estado_gravacao,
-            recording_id,
-        )
+        duracao_ms = _gravar_via_ffmpeg_direto(["-f", "v4l2", "-i", DEVICE_PATH], output_path, estado_gravacao, recording_id)
     else:
-        duracao_ms = _gravar_via_kafka(
-            output_path,
-            source_id,
-            estado_gravacao,
-            recording_id,
-        )
+        duracao_ms = _gravar_via_kafka(output_path, source_id, estado_gravacao, recording_id)
 
-    fim = agora_utc()
-    _finalizar_registro_db(recording_id, fim, duracao_ms)
+    _finalizar_registro_db(recording_id, agora_utc(), duracao_ms)
     print(f"[P6-REC] Gravação '{recording_id}' finalizada e indexada ({duracao_ms} ms).")

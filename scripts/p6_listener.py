@@ -37,7 +37,7 @@ def agora_utc():
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 def obter_cenario(recording_id):
-    conn = sqlite3.connect("p6_metadata.db")
+    conn = sqlite3.connect(os.getenv("P6_DB_PATH", "p6_metadata.db"))
     cursor = conn.cursor()
     cursor.execute("SELECT recording_id, COALESCE(source_id, 'cam0') FROM scenarios WHERE recording_id = ?", (recording_id,))
     row = cursor.fetchone()
@@ -62,7 +62,7 @@ def publicar_estado_atual(state, recording_id=None, source_id=None):
 
 def montar_resposta_recordings(correlation_id, payload_query=None):
     payload_query = payload_query or {}
-    conn = sqlite3.connect("p6_metadata.db")
+    conn = sqlite3.connect(os.getenv("P6_DB_PATH", "p6_metadata.db"))
     cursor = conn.cursor()
     cursor.execute(
         "SELECT recording_id, description, expected_outcome, COALESCE(source_id, 'cam0'), "
