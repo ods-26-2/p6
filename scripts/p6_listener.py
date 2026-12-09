@@ -286,6 +286,11 @@ def tratar_replay_command(produtor, corr_id, payload):
         estado_execucao["speed_factor"] = speed
         estado_execucao["loop"] = loop
 
+        if estado_execucao["ativo"] and acao == "RESTART":
+            estado_execucao["ativo"] = False
+            estado_execucao["pausado"] = False
+            time.sleep(0.3)
+
         if not estado_execucao["ativo"] or acao == "RESTART":
             print(f"[REPLAY] Iniciando cenário {rec_id} (source={source_id})...")
             if subir_gravacao_gcs and os.getenv("P6_GCS_BUCKET"):
